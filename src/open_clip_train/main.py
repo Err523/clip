@@ -42,47 +42,79 @@ LATEST_CHECKPOINT_NAME = "epoch_latest.pt"
 
 
 def random_seed(seed=42, rank=0):
+    """设置随机种子以确保实验可复现性
+
+    Args:
+        seed: 基础随机种子
+        rank: 当前进程的排名（用于分布式训练中为不同进程设置不同种子）
+    """
     torch.manual_seed(seed + rank)
     np.random.seed(seed + rank)
     random.seed(seed + rank)
 
 
 def natural_key(string_):
-    """See http://www.codinghorror.com/blog/archives/001018.html"""
+    """自然排序的键函数，用于按数字排序而非字符串排序
+
+    参考: http://www.codinghorror.com/blog/archives/001018.html
+    例如: 文件名 'epoch10.pt' 会在 'epoch2.pt' 之后，而非字典序的之前
+    """
     return [int(s) if s.isdigit() else s for s in re.split(r'(\d+)', string_.lower())]
 
 
 def get_latest_checkpoint(path: str, remote : bool):
-    # as writen, this glob recurses, so can pick up checkpoints across multiple sub-folders
+    """获取指定路径下最新的检查点文件
+
+    Args:
+        path: 检查点目录路径（本地或S3）
+        remote: 是否为远程S3存储
+
+    Returns:
+        最新检查点的路径，若无检查点则返回None
+    """
+    # 注意：glob递归搜索，可以跨多个子文件夹找到检查点
     if remote:
+        # 从S3获取检查点列表
         result = subprocess.run(["aws", "s3", "ls", path + "/"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         print(result)
         if result.returncode == 1:
             return None
         checkpoints = [os.path.join(path, x.split(' ')[-1]) for x in result.stdout.decode().split('\n')[:-1]]
     else:
+        # 本地文件系统：递归查找所有.pt文件
         checkpoints = glob.glob(path + '**/*.pt', recursive=True)
     if checkpoints:
+        # 使用自然排序（按数字而非字典序）排序，返回最后一个
         checkpoints = sorted(checkpoints, key=natural_key)
         return checkpoints[-1]
     return None
 
 
 def main(args):
+    """CLIP模型训练主函数
+
+    完整的训练流程：
+    1. 解析参数并初始化分布式环境
+    2. 创建模型和数据预处理
+    3. 设置优化器和学习率调度器
+    4. 训练循环（每个epoch训练 + 评估）
+    5. 保存检查点
+    """
     args = parse_args(args)
 
+    # ========== GPU/计算环境初始化 ==========
     if torch.cuda.is_available():
-        # This enables tf32 on Ampere GPUs which is only 8% slower than
-        # float16 and almost as accurate as float32
-        # This was a default in pytorch until 1.12
+        # 启用TF32计算：Ampere GPU上比float16慢8%，但精度几乎与float32相同
+        # 这是PyTorch 1.12之前的默认设置
         torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cudnn.deterministic = False
+        torch.backends.cudnn.benchmark = True  # 启用cudnn自动调优
+        torch.backends.cudnn.deterministic = False  # 允许非确定性以提升性能
 
-    # fully initialize distributed device environment
+    # 完整初始化分布式设备环境（支持多GPU、多节点、Horovod）
     device = init_distributed_device(args)
 
-    # get the name of the experiments
+    # ========== 实验名称生成 ==========
+    # 如果未指定实验名称，则自动生成：日期-模型名-超参数
     if args.name is None:
         # sanitize model name for filesystem / uri use, easier if we don't use / in name as a rule?
         model_name_safe = args.model.replace('/', '-')
@@ -99,9 +131,12 @@ def main(args):
             f"p_{args.precision}",
         ])
 
+    # ========== 检查点恢复（从最新检查点继续训练）==========
     resume_latest = args.resume == 'latest'
     log_base_path = os.path.join(args.logs, args.name)
     args.log_path = None
+
+    # 创建日志目录并设置日志文件
     if is_master(args, local=args.log_local):
         os.makedirs(log_base_path, exist_ok=True)
         log_filename = f'out-{args.rank}' if args.log_local else 'out.log'
@@ -112,14 +147,16 @@ def main(args):
             )
             return -1
 
-    # Setup text logger
+    # 设置日志级别和格式
     args.log_level = logging.DEBUG if args.debug else logging.INFO
     setup_logging(args.log_path, args.log_level)
 
-    # Setup wandb, tensorboard, checkpoint logging
+    # ========== 监控工具配置（wandb / tensorboard）==========
     args.wandb = 'wandb' in args.report_to or 'all' in args.report_to
     args.tensorboard = 'tensorboard' in args.report_to or 'all' in args.report_to
     args.checkpoint_path = os.path.join(log_base_path, "checkpoints")
+
+    # 创建tensorboard和检查点目录（仅主进程）
     if is_master(args):
         args.tensorboard_path = os.path.join(log_base_path, "tensorboard") if args.tensorboard else ''
         for dirname in [args.tensorboard_path, args.checkpoint_path]:
@@ -151,27 +188,29 @@ def main(args):
                     # If no latest checkpoint has been saved yet, don't try to resume
                     resume_from = None
             else:
-                # otherwise, list checkpoint dir contents and pick the newest checkpoint
+                # 否则列出检查点目录，找到最新的检查点
                 resume_from = get_latest_checkpoint(checkpoint_path, remote=args.remote_sync is not None)
             if resume_from:
                 logging.info(f'Found latest resume checkpoint at {resume_from}.')
             else:
                 logging.info(f'No latest resume checkpoint found in {checkpoint_path}.')
+        # 分布式训练时，同步检查点路径到所有进程
         if args.distributed:
-            # sync found checkpoint path to all ranks
             resume_from = broadcast_object(args, resume_from)
         args.resume = resume_from
 
+    # 复制代码库到日志目录（保存实验快照）
     if args.copy_codebase:
         copy_codebase(args)
 
-    # start the sync proces if remote-sync is not None
+    # ========== 启动远程同步进程（可选）==========
+    # 将本地日志定期同步到远程S3
     remote_sync_process = None
     if is_master(args) and args.remote_sync is not None:
-        # first make sure it works
+        # 首先测试同步是否正常工作
         result = remote_sync(
-            os.path.join(args.logs, args.name), 
-            os.path.join(args.remote_sync, args.name), 
+            os.path.join(args.logs, args.name),
+            os.path.join(args.remote_sync, args.name),
             args.remote_sync_protocol
         )
         if result:
@@ -179,15 +218,16 @@ def main(args):
         else:
             logging.info('Error: remote sync failed. Exiting.')
             return -1
-        # if all looks good, start a process to do this every args.remote_sync_frequency seconds
+        # 启动后台进程定期同步
         remote_sync_process = start_sync_process(
             args.remote_sync_frequency,
-            os.path.join(args.logs, args.name), 
-            os.path.join(args.remote_sync, args.name), 
+            os.path.join(args.logs, args.name),
+            os.path.join(args.remote_sync, args.name),
             args.remote_sync_protocol
         )
         remote_sync_process.start()
 
+    # 警告：FP16精度建议使用AMP混合精度
     if args.precision == 'fp16':
         logging.warning(
             'It is recommended to use AMP mixed-precision instead of FP16. '
@@ -204,22 +244,29 @@ def main(args):
     else:
         logging.info(f'Running with a single process. Device {args.device}.')
 
+    # ========== 蒸馏学习设置（可选）==========
     dist_model = None
     args.distill = args.distill_model is not None and args.distill_pretrained is not None
     if args.distill:
-        #FIXME: support distillation with grad accum.
-        assert args.accum_freq == 1
-        #FIXME: support distillation with coca.
-        assert 'coca' not in args.model.lower()
+        # 注意：当前不支持梯度累积和CoCa模型的蒸馏
+        assert args.accum_freq == 1, "蒸馏学习暂不支持梯度累积"
+        assert 'coca' not in args.model.lower(), "蒸馏学习暂不支持CoCa模型"
 
     if isinstance(args.force_image_size, (tuple, list)) and len(args.force_image_size) == 1:
-        # arg is nargs, single (square) image size list -> int
+        # 只有一个图像尺寸时转为整数
         args.force_image_size = args.force_image_size[0]
+
+    # 设置随机种子
     random_seed(args.seed, 0)
+
+    # ========== 创建模型和图像/文本预处理 ==========
     model_kwargs = {}
     if args.siglip:
-        model_kwargs['init_logit_scale'] = np.log(10)  # different from CLIP
+        # SigLIP使用不同的logit缩放初始化（与标准CLIP不同）
+        model_kwargs['init_logit_scale'] = np.log(10)
         model_kwargs['init_logit_bias'] = -10
+
+    # 创建CLIP模型、训练预处理、验证预处理
     model, preprocess_train, preprocess_val = create_model_and_transforms(
         args.model,
         args.pretrained,
@@ -242,15 +289,17 @@ def main(args):
         **model_kwargs,
     )
     if args.distill:
-        # FIXME: currently assumes the model you're distilling from has the same tokenizer & transforms.
+        # 创建蒸馏教师模型（假设使用相同的tokenizer和transforms）
         dist_model, _, _ = create_model_and_transforms(
-            args.distill_model, 
+            args.distill_model,
             args.distill_pretrained,
             device=device,
             precision=args.precision,
             output_dict=True,
             cache_dir=args.cache_dir,
         )
+
+    # ========== BitsAndBytes Int8量化（可选，实验性）==========
     if args.use_bnb_linear is not None:
         print('=> using a layer from bitsandbytes.\n'
               '   this is an experimental feature which requires two extra pip installs\n'
@@ -263,24 +312,30 @@ def main(args):
         replace_linear(model, linear_replacement_cls)
         model = model.to(device)
 
+    # 为每个进程设置不同种子
     random_seed(args.seed, args.rank)
 
+    # TorchScript追踪（仅用于CPU推理优化）
     if args.trace:
         model = trace_model(model, batch_size=args.batch_size, device=device)
 
+    # ========== 锁定模型部分参数（可选，用于LiT等方法）==========
     if args.lock_image:
-        # lock image tower as per LiT - https://arxiv.org/abs/2111.07991
+        # 锁定图像塔，参考LiT方法 - https://arxiv.org/abs/2111.07991
         model.lock_image_tower(
             unlocked_groups=args.lock_image_unlocked_groups,
             freeze_bn_stats=args.lock_image_freeze_bn_stats)
     if args.lock_text:
+        # 锁定文本塔
         model.lock_text_tower(
             unlocked_layers=args.lock_text_unlocked_layers,
             freeze_layer_norm=args.lock_text_freeze_layer_norm)
 
+    # 梯度检查点（节省显存）
     if args.grad_checkpointing:
         model.set_grad_checkpointing()
 
+    # 打印模型信息（仅主进程）
     if is_master(args):
         logging.info("Model:")
         logging.info(f"{str(model)}")
@@ -292,25 +347,30 @@ def main(args):
                 logging.info(f"  {name}: {val}")
                 f.write(f"{name}: {val}\n")
 
+    # ========== 分布式训练包装 ==========
     if args.distributed and not args.horovod:
+        # 批归一化同步（适用于多GPU同步统计量）
         if args.use_bn_sync:
             model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
         ddp_args = {}
         if args.ddp_static_graph:
-            # this doesn't exist in older PyTorch, arg only added if enabled
+            # 启用静态计算图优化（PyTorch 2.x新特性）
             ddp_args['static_graph'] = True
+        # 使用DistributedDataParallel进行多GPU训练
         model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[device], **ddp_args)
-    
+
+        # 蒸馏模型的分布式包装
         if args.distill:
             dist_model = torch.nn.parallel.DistributedDataParallel(dist_model, device_ids=[device], **ddp_args)
 
-    # create optimizer and scaler
+    # ========== 优化器和混合精度缩放器初始化 ==========
     optimizer = None
     scaler = None
 
     if args.train_data or args.dataset_type == "synthetic":
         assert not args.trace, 'Cannot train with traced model'
 
+        # 选择优化器类型
         opt = getattr(args, 'opt', 'adamw').lower()
         if opt.startswith('timm/'):
             from timm.optim import create_optimizer_v2
@@ -331,18 +391,22 @@ def main(args):
                 **opt_kwargs,
             )
         else:
-            # If some params are not passed, we use the default values based on model name.
+            # 标准优化器：根据模型名称使用默认参数
+            # 区分需要权重衰减和不需要权重衰减的参数
+            # bias、LayerNorm、1D参数、logit_scale 不需要权重衰减
             exclude = lambda n, p: p.ndim < 2 or "bn" in n or "ln" in n or "bias" in n or 'logit_scale' in n
             include = lambda n, p: not exclude(n, p)
 
             named_parameters = list(model.named_parameters())
+            # 增益/偏置参数（不衰减）
             gain_or_bias_params = [p for n, p in named_parameters if exclude(n, p) and p.requires_grad]
+            # 其他参数（衰减）
             rest_params = [p for n, p in named_parameters if include(n, p) and p.requires_grad]
 
             if opt == 'adamw':
                 optimizer = optim.AdamW(
                     [
-                        {"params": gain_or_bias_params, "weight_decay": 0.},
+                        {"params": gain_or_bias_params, "weight_decay": 0.},  # 偏置和归一化层不衰减
                         {"params": rest_params, "weight_decay": args.wd},
                     ],
                     lr=args.lr,
@@ -360,26 +424,30 @@ def main(args):
                 f'Created {type(optimizer).__name__} ({args.opt}) optimizer: {defaults}'
             )
 
+        # Horovod分布式优化器
         if args.horovod:
             optimizer = hvd.DistributedOptimizer(optimizer, named_parameters=model.named_parameters())
             hvd.broadcast_parameters(model.state_dict(), root_rank=0)
             hvd.broadcast_optimizer_state(optimizer, root_rank=0)
 
+        # ========== AMP混合精度GradScaler初始化 ==========
         scaler = None
         if args.precision == "amp":
+            # PyTorch 2.0+使用torch.amp.GradScaler，旧版本使用torch.cuda.amp.GradScaler
             try:
                 scaler = torch.amp.GradScaler(device=device)
             except (AttributeError, TypeError) as e:
                 scaler = torch.cuda.amp.GradScaler()
 
-    # optionally resume from a checkpoint
+    # ========== 恢复检查点（可选）==========
     start_epoch = 0
     if args.resume is not None:
         checkpoint = pt_load(args.resume, map_location='cpu')
         if 'epoch' in checkpoint:
-            # resuming a train checkpoint w/ epoch and optimizer state
+            # 完整检查点：包含epoch、优化器状态、scaler状态
             start_epoch = checkpoint["epoch"]
             sd = checkpoint["state_dict"]
+            # 移除'DDP'包装带来的'module.'前缀
             if not args.distributed and next(iter(sd.items()))[0].startswith('module'):
                 sd = {k[len('module.'):]: v for k, v in sd.items()}
             model.load_state_dict(sd)
@@ -389,11 +457,11 @@ def main(args):
                 scaler.load_state_dict(checkpoint['scaler'])
             logging.info(f"=> resuming checkpoint '{args.resume}' (epoch {start_epoch})")
         else:
-            # loading a bare (model only) checkpoint for fine-tune or evaluation
+            # 仅模型检查点：用于微调或评估
             model.load_state_dict(checkpoint)
             logging.info(f"=> loaded checkpoint '{args.resume}' (epoch {start_epoch})")
 
-    # initialize datasets
+    # ========== 数据集和分词器初始化 ==========
     tokenizer = get_tokenizer(args.model, cache_dir=args.cache_dir, context_length=args.force_context_length)
     data = get_data(
         args,
@@ -403,15 +471,19 @@ def main(args):
     )
     assert len(data), 'At least one train or eval dataset must be specified.'
 
-    # create scheduler if train
+    # ========== 学习率调度器创建 ==========
     scheduler = None
     if 'train' in data and optimizer is not None:
+        # 计算总训练步数（考虑梯度累积）
         total_steps = (data["train"].dataloader.num_batches // args.accum_freq) * args.epochs
         if args.lr_scheduler == "cosine":
+            # 余弦退火学习率
             scheduler = cosine_lr(optimizer, args.lr, args.warmup, total_steps)
         elif args.lr_scheduler == "const":
+            # 常数学习率
             scheduler = const_lr(optimizer, args.lr, args.warmup, total_steps)
         elif args.lr_scheduler == "const-cooldown":
+            # 常数学习率 + 冷却期
             assert args.epochs_cooldown is not None,\
                 "Please specify the number of cooldown epochs for this lr schedule."
             cooldown_steps = (data["train"].dataloader.num_batches // args.accum_freq) * args.epochs_cooldown
@@ -423,20 +495,22 @@ def main(args):
                 f'Unknown scheduler, {args.lr_scheduler}. Available options are: cosine, const, const-cooldown.')
             exit(1)
 
-    # determine if this worker should save logs and checkpoints. only do so if it is rank == 0
+    # ========== 确定是否需要保存日志（仅主进程）==========
     args.save_logs = args.logs and args.logs.lower() != 'none' and is_master(args)
     writer = None
+    # TensorBoard日志记录器
     if args.save_logs and args.tensorboard:
         assert tensorboard is not None, "Please install tensorboard."
         writer = tensorboard.SummaryWriter(args.tensorboard_path)
 
+    # ========== WandB日志初始化 ==========
     if args.wandb and is_master(args):
         assert wandb is not None, 'Please install wandb.'
         logging.debug('Starting wandb.')
         args.train_sz = data["train"].dataloader.num_samples
         if args.val_data is not None:
             args.val_sz = data["val"].dataloader.num_samples
-        # you will have to configure this for your project!
+        # 初始化wandb实验追踪
         wandb.init(
             project=args.wandb_project_name,
             name=args.name,
@@ -447,22 +521,24 @@ def main(args):
             config=vars(args),
         )
         if args.debug:
-            wandb.watch(model, log='all')
-        wandb.save(params_file)
+            wandb.watch(model, log='all')  # 记录模型梯度/参数
+        wandb.save(params_file)  # 保存参数文件
         logging.debug('Finished loading wandb.')
 
-    # Pytorch 2.0 adds '_orig_mod.' prefix to keys of state_dict() of compiled models.
-    # For compatibility, we save state_dict() of the original model, which shares the
-    # weights without the prefix.
+    # PyTorch 2.0编译模型会在state_dict()的key前添加'_orig_mod.'前缀
+    # 为保持兼容性，保存原始模型的state_dict()（不含前缀）
     original_model = model
+
+    # PyTorch 2.0编译优化（可选，使用torch.compile加速）
+    # 注意：编译 + 梯度检查点 + 分布式训练时，需要禁用DDP优化器
     if args.torchcompile:
         logging.info('Compiling model...')
 
         if args.grad_checkpointing and args.distributed:
             logging.info('Disabling DDP dynamo optimizer when grad checkpointing enabled.')
-            # As of now (~PyTorch 2.4/2.5), compile + grad checkpointing work, but DDP optimizer must be disabled
             torch._dynamo.config.optimize_ddp = False
 
+        # 过滤torch.compile的冗长日志
         filter_prefixes = (
             "torch._dynamo",
             "torch._inductor",
@@ -477,34 +553,39 @@ def main(args):
 
         model = torch.compile(original_model)
 
+    # 仅评估模式（无训练数据）
     if 'train' not in data:
-        # If using int8, convert to inference mode.
+        # Int8量化模型转为推理模式
         if args.use_bnb_linear is not None:
             from open_clip.utils import convert_int8_model_to_inference_mode
             convert_int8_model_to_inference_mode(model)
-        # Evaluate.
+        # 运行评估
         evaluate(model, data, start_epoch, args, tb_writer=writer, tokenizer=tokenizer)
         return
 
+    # ========== 创建损失函数 ==========
     loss = create_loss(args)
 
+    # ========== 训练循环 ==========
     for epoch in range(start_epoch, args.epochs):
         if is_master(args):
             logging.info(f'Start epoch {epoch}')
 
+        # 训练一个epoch
         train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist_model, args, tb_writer=writer)
         completed_epoch = epoch + 1
 
+        # ========== Epoch结束后评估 ==========
         if any(v in data for v in ('val', 'imagenet-val', 'imagenet-v2')):
             evaluate(model, data, completed_epoch, args, tb_writer=writer, tokenizer=tokenizer)
-            # sync to avoid some processes advancing/exiting while rank 0 finishes eval
+            # 同步所有进程，确保主进程完成评估后再继续
             if args.distributed:
                 if args.horovod:
                     hvd.join()
                 else:
                     torch.distributed.barrier()
 
-        # Saving checkpoints.
+        # ========== 保存检查点 ==========
         if args.save_logs:
             checkpoint_dict = {
                 "epoch": completed_epoch,
@@ -530,23 +611,24 @@ def main(args):
                         os.remove(previous_checkpoint)
 
             if args.save_most_recent:
-                # try not to corrupt the latest checkpoint if save fails
+                # 保存最新检查点到固定文件名（先写临时文件再原子替换，防止损坏）
                 tmp_save_path = os.path.join(args.checkpoint_path, "tmp.pt")
                 latest_save_path = os.path.join(args.checkpoint_path, LATEST_CHECKPOINT_NAME)
                 torch.save(checkpoint_dict, tmp_save_path)
                 os.replace(tmp_save_path, latest_save_path)
 
-        # keep nodes in sync during checkpointing
+        # 检查点保存后同步所有进程
         if args.distributed:
             if args.horovod:
                 hvd.join()
             else:
                 torch.distributed.barrier()
 
+    # 关闭wandb
     if args.wandb and is_master(args):
         wandb.finish()
 
-    # run a final sync.
+    # 最终远程同步（将本地日志同步到远程S3）
     if remote_sync_process is not None:
         logging.info('Final remote sync.')
         remote_sync_process.terminate()
@@ -562,6 +644,10 @@ def main(args):
     
 
 def copy_codebase(args):
+    """将代码库复制到日志目录，保存实验的完整代码快照
+
+    用于确保实验可复现：保存训练时的完整代码状态
+    """
     from shutil import copytree, ignore_patterns
     new_code_path = os.path.join(args.logs, args.name, "code")
     if os.path.exists(new_code_path):
@@ -570,9 +656,11 @@ def copy_codebase(args):
         )
         return -1
     print(f"Copying codebase to {new_code_path}")
+    # 向上追溯到项目根目录
     current_code_path = os.path.realpath(__file__)
     for _ in range(3):
         current_code_path = os.path.dirname(current_code_path)
+    # 排除日志、wandb等目录
     copytree(current_code_path, new_code_path, ignore=ignore_patterns('log', 'logs', 'wandb'))
     print("Done copying code.")
     return 1

@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \"import numpy as np; arr = np.load\\('D:/fzu/entity_embedding_20ep.npy'\\); print\\(f'Shape: {arr.shape}'\\)\")",
+      "Bash(python -c ':*)",
+      "Bash(python convert_spatial_triplets.py --triplet-file D:/fzu/spatial_relations_merged.txt --vector-file D:/fzu/entity_embedding_20ep.npy --output-dir D:/fzu/clip_format/ --gpkg-file D:/fzu/my_data.gpkg)",
+      "Bash(python convert_spatial_triplets.py --triplet-file D:/fzu/spatial_relations_merged.txt --vector-file D:/fzu/entity_embedding_20ep.npy --gpkg-file D:/fzu/my_data.gpkg --output-dir D:/fzu/clip_format/)"
+    ]
+  }
+}
