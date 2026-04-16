@@ -270,6 +270,7 @@ def main():
     WARMUP_EPOCHS = 1
     GRAD_CLIP_NORM = 1.0
     VAL_SPLIT_RATIO = 0.2  # 验证集比例
+    VAL_FREQUENCY = 5  # 每隔 5 个 epoch 验证一次
     LOG_EVERY = 10
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -307,8 +308,8 @@ def main():
     )
 
     # 学习率调度器 - cosine annealing
-    num_training_steps = len(dataloader) * EPOCHS
-    num_warmup_steps = len(dataloader) * WARMUP_EPOCHS
+    num_training_steps = len(train_dataloader) * EPOCHS
+    num_warmup_steps = len(train_dataloader) * WARMUP_EPOCHS
 
     def lr_lambda(current_step):
         if current_step < num_warmup_steps:
@@ -342,21 +343,35 @@ def main():
             grad_clip_norm=GRAD_CLIP_NORM,
         )
 
-        # Evaluate
-        val_metrics = evaluate(model, dataloader, DEVICE)
+        # 条件验证：每隔 val_frequency 个 epoch 验证一次
+        if (epoch + 1) % VAL_FREQUENCY == 0:
+            logger.info(f"Running validation at epoch {epoch}...")
+            val_dataset = SpatialDataset(DATA_DIR, mode='val', split_ratio=VAL_SPLIT_RATIO)
+            val_dataloader = torch.utils.data.DataLoader(
+                val_dataset,
+                batch_size=BATCH_SIZE,
+                shuffle=False,
+                num_workers=0,
+                pin_memory=True,
+            )
+            val_metrics = evaluate(model, val_dataloader, DEVICE)
+            logger.info(
+                f"Epoch {epoch} Val Loss: {val_metrics['val_loss']:.4f}\n"
+                f"  Val R@1: {val_metrics['image_to_text_R@1']:.4f}\n"
+                f"  Val Mean Rank: {val_metrics['image_to_text_mean_rank']:.1f}"
+            )
+        else:
+            val_metrics = None
 
         epoch_time = time.time() - epoch_start_time
 
         logger.info(
             f"\nEpoch {epoch}/{EPOCHS} completed in {epoch_time:.1f}s\n"
-            f"  Train Loss: {train_loss:.4f}\n"
-            f"  Val Loss: {val_metrics['val_loss']:.4f}\n"
-            f"  Val R@1: {val_metrics['image_to_text_R@1']:.4f}\n"
-            f"  Val Mean Rank: {val_metrics['image_to_text_mean_rank']:.1f}\n"
+            f"  Train Loss: {train_loss:.4f}"
         )
 
-        # Save checkpoint
-        if val_metrics["val_loss"] < best_loss:
+        # Save checkpoint (only when validation was run)
+        if val_metrics is not None and val_metrics["val_loss"] < best_loss:
             best_loss = val_metrics["val_loss"]
             checkpoint_path = os.path.join(OUTPUT_DIR, "best_model.pt")
             torch.save(
