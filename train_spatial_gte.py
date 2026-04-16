@@ -260,7 +260,7 @@ def main():
     # 配置
     DATA_DIR = "clip_format"
     OUTPUT_DIR = "output_spatial_gte"
-    DEVICE = "cuda"
+    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
     # 训练超参数
     BATCH_SIZE = 32
@@ -345,7 +345,7 @@ def main():
 
         # 条件验证：每隔 val_frequency 个 epoch 验证一次
         if (epoch + 1) % VAL_FREQUENCY == 0:
-            logger.info(f"Running validation at epoch {epoch}...")
+            logger.info(f"Running validation at epoch {epoch + 1}...")
             val_dataset = SpatialDataset(DATA_DIR, mode='val', split_ratio=VAL_SPLIT_RATIO)
             val_dataloader = torch.utils.data.DataLoader(
                 val_dataset,
@@ -356,7 +356,7 @@ def main():
             )
             val_metrics = evaluate(model, val_dataloader, DEVICE)
             logger.info(
-                f"Epoch {epoch} Val Loss: {val_metrics['val_loss']:.4f}\n"
+                f"Epoch {epoch + 1} Val Loss: {val_metrics['val_loss']:.4f}\n"
                 f"  Val R@1: {val_metrics['image_to_text_R@1']:.4f}\n"
                 f"  Val Mean Rank: {val_metrics['image_to_text_mean_rank']:.1f}"
             )
@@ -366,7 +366,7 @@ def main():
         epoch_time = time.time() - epoch_start_time
 
         logger.info(
-            f"\nEpoch {epoch}/{EPOCHS} completed in {epoch_time:.1f}s\n"
+            f"\nEpoch {epoch + 1}/{EPOCHS} completed in {epoch_time:.1f}s\n"
             f"  Train Loss: {train_loss:.4f}"
         )
 
