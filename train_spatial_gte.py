@@ -269,6 +269,7 @@ def main():
     WEIGHT_DECAY = 0.01
     WARMUP_EPOCHS = 1
     GRAD_CLIP_NORM = 1.0
+    VAL_SPLIT_RATIO = 0.2  # 验证集比例
     LOG_EVERY = 10
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -286,17 +287,17 @@ def main():
         f"Model created. Parameters: {sum(p.numel() for p in model.parameters()):,}"
     )
 
-    # 创建数据集
+    # 创建训练数据集
     logger.info(f"Loading data from {DATA_DIR}...")
-    dataset = SpatialDataset(DATA_DIR)
-    dataloader = torch.utils.data.DataLoader(
-        dataset,
+    train_dataset = SpatialDataset(DATA_DIR, mode='train', split_ratio=VAL_SPLIT_RATIO)
+    train_dataloader = torch.utils.data.DataLoader(
+        train_dataset,
         batch_size=BATCH_SIZE,
         shuffle=True,
         num_workers=0,
         pin_memory=True,
     )
-    logger.info(f"Dataset size: {len(dataset)}, Batches: {len(dataloader)}")
+    logger.info(f"Train dataset size: {len(train_dataset)}, Batches: {len(train_dataloader)}")
 
     # 优化器
     optimizer = torch.optim.AdamW(
@@ -332,7 +333,7 @@ def main():
         # Train
         train_loss = train_one_epoch(
             model=model,
-            dataloader=dataloader,
+            dataloader=train_dataloader,
             optimizer=optimizer,
             scheduler=scheduler,
             epoch=epoch,
